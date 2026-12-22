@@ -1,0 +1,29 @@
+# Kernel build artifacts
+*.o
+*.ko
+*.ko.cmd
+*.mod.c
+*.mod.o
+*.order
+*.symvers
+*.cmd
+.tmp_versions/
+Module.markers
+
+# Compiled user-space binaries
+apps/v4l2_bench
+apps/apriltag_pipeline
+apps/apriltag_cpu_baseline
+*.out
+
+# Python & OS clutter
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+*.swp
+*~
+
+# Local personal notes / study sheets (kept locally, excluded from GitHub)
+docs/DEMO_GUIDE.md
+docs/PROJECT_COMPLETE_SUMMARY.md

@@ -1,0 +1,373 @@
+diff -ruN upstream_uvc/Makefile uvcvideo_zc/Makefile
+--- upstream_uvc/Makefile	2026-12-15 03:13:17.878375712 +0800
++++ uvcvideo_zc/Makefile	2026-12-15 03:16:13.399529273 +0800
+@@ -1,6 +1,17 @@
+-uvcvideo-objs  := uvc_driver.o uvc_queue.o uvc_v4l2.o uvc_video.o uvc_ctrl.o \
+-		  uvc_status.o uvc_isight.o uvc_debugfs.o
++# Out-of-tree Kbuild Makefile for uvcvideo_zc (V4L2 CMA / DMA-BUF Zero-Copy UVC Driver)
++KDIR ?= /lib/modules/$(shell uname -r)/build
++PWD  := $(shell pwd)
++
++uvcvideo_zc-objs := uvc_driver.o uvc_queue.o uvc_v4l2.o uvc_video.o uvc_ctrl.o \
++                    uvc_status.o uvc_isight.o uvc_debugfs.o
+ ifeq ($(CONFIG_MEDIA_CONTROLLER),y)
+-uvcvideo-objs  += uvc_entity.o
++uvcvideo_zc-objs += uvc_entity.o
+ endif
+-obj-$(CONFIG_USB_VIDEO_CLASS) += uvcvideo.o
++
++obj-m += uvcvideo_zc.o
++
++all:
++	$(MAKE) -C $(KDIR) M=$(PWD) modules
++
++clean:
++	$(MAKE) -C $(KDIR) M=$(PWD) clean
+diff -ruN upstream_uvc/uvc_debugfs.c uvcvideo_zc/uvc_debugfs.c
+--- upstream_uvc/uvc_debugfs.c	2026-12-15 03:13:22.810423670 +0800
++++ uvcvideo_zc/uvc_debugfs.c	2026-12-15 03:16:13.403529523 +0800
+@@ -69,6 +69,60 @@
+ 	.release = uvc_debugfs_stats_release,
+ };
+ 
++static int uvc_debugfs_zc_open(struct inode *inode, struct file *file)
++{
++	struct uvc_streaming *stream = inode->i_private;
++	struct uvc_zc_stats *s = &stream->queue.zc_stats;
++	struct uvc_debugfs_buffer *buf;
++	u64 avg_us = 0, last_us = 0;
++
++	buf = kmalloc(sizeof(*buf), GFP_KERNEL);
++	if (buf == NULL)
++		return -ENOMEM;
++
++	if (s->interval_samples > 0)
++		avg_us = div64_u64(s->total_interval_ns, s->interval_samples * 1000ULL);
++	last_us = div64_u64(s->last_interval_ns, 1000ULL);
++
++	buf->count = scnprintf(buf->data, sizeof(buf->data),
++		"driver: uvcvideo_zc (%s)\n"
++		"mem_ops: vb2_dma_contig (CMA)\n"
++		"dma_dev: %s\n"
++		"alloc_buffers: %u x %u bytes\n"
++		"last_cma_dma_addr: %pad\n"
++		"dmabuf_exports: %lld\n"
++		"read_calls: %lld\n"
++		"read_bytes: %lld\n"
++		"frames_done: %lld\n"
++		"frames_dropped: %lld\n"
++		"last_frame_bytes: %llu\n"
++		"last_interval_us: %llu\n"
++		"avg_interval_us: %llu\n",
++		DRIVER_VERSION,
++		stream->queue.queue.dev ? dev_name(stream->queue.queue.dev) : "null",
++		s->alloc_buf_count, s->alloc_buf_size,
++		&s->last_dma_addr,
++		(long long)atomic64_read(&s->dmabuf_exports),
++		(long long)atomic64_read(&s->read_calls),
++		(long long)atomic64_read(&s->read_bytes),
++		(long long)atomic64_read(&s->frames_done),
++		(long long)atomic64_read(&s->frames_dropped),
++		(unsigned long long)s->last_frame_bytes,
++		(unsigned long long)last_us,
++		(unsigned long long)avg_us);
++
++	file->private_data = buf;
++	return 0;
++}
++
++static const struct file_operations uvc_debugfs_zc_fops = {
++	.owner = THIS_MODULE,
++	.open = uvc_debugfs_zc_open,
++	.llseek = no_llseek,
++	.read = uvc_debugfs_stats_read,
++	.release = uvc_debugfs_stats_release,
++};
++
+ /* -----------------------------------------------------------------------------
+  * Global and stream initialization/cleanup
+  */
+@@ -95,6 +149,9 @@
+ 
+ 	stream->debugfs_dir = dent;
+ 
++	debugfs_create_file("zc_stats", 0444, stream->debugfs_dir,
++			    stream, &uvc_debugfs_zc_fops);
++
+ 	dent = debugfs_create_file("stats", 0444, stream->debugfs_dir,
+ 				   stream, &uvc_debugfs_stats_fops);
+ 	if (IS_ERR_OR_NULL(dent)) {
+@@ -119,7 +176,7 @@
+ {
+ 	struct dentry *dir;
+ 
+-	dir = debugfs_create_dir("uvcvideo", usb_debug_root);
++	dir = debugfs_create_dir("uvcvideo_zc", usb_debug_root);
+ 	if (IS_ERR_OR_NULL(dir)) {
+ 		uvc_printk(KERN_INFO, "Unable to create debugfs directory\n");
+ 		return -ENODATA;
+diff -ruN upstream_uvc/uvc_driver.c uvcvideo_zc/uvc_driver.c
+--- upstream_uvc/uvc_driver.c	2026-12-15 03:13:19.102385682 +0800
++++ uvcvideo_zc/uvc_driver.c	2026-12-15 03:16:13.403529523 +0800
+@@ -30,13 +30,16 @@
+ 
+ #define DRIVER_AUTHOR		"Laurent Pinchart " \
+ 				"<laurent.pinchart@ideasonboard.com>"
+-#define DRIVER_DESC		"USB Video Class driver"
++#define DRIVER_DESC		"USB Video Class Zero-Copy Driver (V4L2 CMA/DMA-BUF)"
+ 
+ unsigned int uvc_clock_param = CLOCK_MONOTONIC;
+ unsigned int uvc_hw_timestamps_param;
+ unsigned int uvc_no_drop_param;
+ static unsigned int uvc_quirks_param = -1;
+ unsigned int uvc_trace_param;
++unsigned int uvc_zc_debug = 1;
++module_param_named(zc_debug, uvc_zc_debug, uint, S_IRUGO|S_IWUSR);
++MODULE_PARM_DESC(zc_debug, "Enable zero-copy CMA/DMA-BUF kernel log messages");
+ unsigned int uvc_timeout_param = UVC_CTRL_STREAMING_TIMEOUT;
+ 
+ /* ------------------------------------------------------------------------
+@@ -2956,7 +2959,7 @@
+ 
+ struct uvc_driver uvc_driver = {
+ 	.driver = {
+-		.name		= "uvcvideo",
++		.name		= "uvcvideo_zc",
+ 		.probe		= uvc_probe,
+ 		.disconnect	= uvc_disconnect,
+ 		.suspend	= uvc_suspend,
+diff -ruN upstream_uvc/uvc_queue.c uvcvideo_zc/uvc_queue.c
+--- upstream_uvc/uvc_queue.c	2026-12-15 03:13:19.646390598 +0800
++++ uvcvideo_zc/uvc_queue.c	2026-12-15 03:16:13.399529273 +0800
+@@ -21,7 +21,8 @@
+ #include <linux/vmalloc.h>
+ #include <linux/wait.h>
+ #include <media/videobuf2-v4l2.h>
+-#include <media/videobuf2-vmalloc.h>
++#include <linux/ktime.h>
++#include <media/videobuf2-dma-contig.h>
+ 
+ #include "uvcvideo.h"
+ 
+@@ -82,6 +83,13 @@
+ 		return sizes[0] < size ? -EINVAL : 0;
+ 	*nplanes = 1;
+ 	sizes[0] = size;
++	alloc_devs[0] = vq->dev;
++
++	queue->zc_stats.alloc_buf_count = *nbuffers;
++	queue->zc_stats.alloc_buf_size = size;
++	if (uvc_zc_debug)
++		pr_info("uvcvideo_zc: vb2_dma_contig queue_setup: %u buffers x %u bytes (dma_dev=%s)\n",
++			*nbuffers, size, vq->dev ? dev_name(vq->dev) : "null");
+ 	return 0;
+ }
+ 
+@@ -104,6 +112,7 @@
+ 	buf->error = 0;
+ 	buf->mem = vb2_plane_vaddr(vb, 0);
+ 	buf->length = vb2_plane_size(vb, 0);
++	queue->zc_stats.last_dma_addr = vb2_dma_contig_plane_dma_addr(vb, 0);
+ 	if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE)
+ 		buf->bytesused = 0;
+ 	else
+@@ -191,14 +200,18 @@
+ int uvc_queue_init(struct uvc_video_queue *queue, enum v4l2_buf_type type,
+ 		    int drop_corrupted)
+ {
++	struct uvc_streaming *stream = uvc_queue_to_stream(queue);
+ 	int ret;
+ 
++	memset(&queue->zc_stats, 0, sizeof(queue->zc_stats));
++
+ 	queue->queue.type = type;
+-	queue->queue.io_modes = VB2_MMAP | VB2_USERPTR | VB2_DMABUF;
++	queue->queue.io_modes = VB2_MMAP | VB2_USERPTR | VB2_DMABUF | VB2_READ;
+ 	queue->queue.drv_priv = queue;
+ 	queue->queue.buf_struct_size = sizeof(struct uvc_buffer);
+ 	queue->queue.ops = &uvc_queue_qops;
+-	queue->queue.mem_ops = &vb2_vmalloc_memops;
++	queue->queue.mem_ops = &vb2_dma_contig_memops;
++	queue->queue.dev = stream->dev->udev->bus->controller;
+ 	queue->queue.timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC
+ 		| V4L2_BUF_FLAG_TSTAMP_SRC_SOE;
+ 	queue->queue.lock = &queue->mutex;
+@@ -211,6 +224,10 @@
+ 	INIT_LIST_HEAD(&queue->irqqueue);
+ 	queue->flags = drop_corrupted ? UVC_QUEUE_DROP_CORRUPTED : 0;
+ 
++	if (uvc_zc_debug)
++		pr_info("uvcvideo_zc: initialized vb2_dma_contig queue (dma_dev=%s, modes=MMAP|USERPTR|DMABUF|READ)\n",
++			queue->queue.dev ? dev_name(queue->queue.dev) : "null");
++
+ 	return 0;
+ }
+ 
+@@ -278,6 +295,16 @@
+ 
+ 	mutex_lock(&queue->mutex);
+ 	ret = vb2_expbuf(&queue->queue, exp);
++	if (ret == 0) {
++		dma_addr_t dma_addr = 0;
++		if (exp->index < queue->queue.num_buffers && queue->queue.bufs[exp->index])
++			dma_addr = vb2_dma_contig_plane_dma_addr(queue->queue.bufs[exp->index], 0);
++		queue->zc_stats.last_dma_addr = dma_addr;
++		atomic64_inc(&queue->zc_stats.dmabuf_exports);
++		if (uvc_zc_debug)
++			pr_info("uvcvideo_zc: VIDIOC_EXPBUF idx=%u -> dmabuf_fd=%d (cma_dma_addr=%pad)\n",
++				exp->index, exp->fd, &dma_addr);
++	}
+ 	mutex_unlock(&queue->mutex);
+ 
+ 	return ret;
+@@ -342,6 +369,23 @@
+ 	return ret;
+ }
+ 
++ssize_t uvc_queue_read(struct uvc_video_queue *queue, char __user *data,
++		       size_t count, loff_t *ppos, int nonblocking)
++{
++	ssize_t ret;
++
++	mutex_lock(&queue->mutex);
++	ret = (ssize_t)vb2_read(&queue->queue, data, count, ppos, nonblocking);
++	mutex_unlock(&queue->mutex);
++
++	if (ret > 0) {
++		atomic64_inc(&queue->zc_stats.read_calls);
++		atomic64_add(ret, &queue->zc_stats.read_bytes);
++	}
++
++	return ret;
++}
++
+ /* -----------------------------------------------------------------------------
+  *
+  */
+@@ -396,6 +440,7 @@
+ 	unsigned long flags;
+ 
+ 	if ((queue->flags & UVC_QUEUE_DROP_CORRUPTED) && buf->error) {
++		atomic64_inc(&queue->zc_stats.frames_dropped);
+ 		buf->error = 0;
+ 		buf->state = UVC_BUF_STATE_QUEUED;
+ 		buf->bytesused = 0;
+@@ -403,6 +448,22 @@
+ 		return buf;
+ 	}
+ 
++	{
++		u64 now_ns = ktime_get_ns();
++		if (queue->zc_stats.last_done_ns != 0 && now_ns > queue->zc_stats.last_done_ns) {
++			u64 delta = now_ns - queue->zc_stats.last_done_ns;
++			/* Ignore stream restart pauses > 1s in running average */
++			if (delta < 1000000000ULL) {
++				queue->zc_stats.last_interval_ns = delta;
++				queue->zc_stats.total_interval_ns += delta;
++				queue->zc_stats.interval_samples++;
++			}
++		}
++		queue->zc_stats.last_done_ns = now_ns;
++		queue->zc_stats.last_frame_bytes = buf->bytesused;
++		atomic64_inc(&queue->zc_stats.frames_done);
++	}
++
+ 	spin_lock_irqsave(&queue->irqlock, flags);
+ 	list_del(&buf->queue);
+ 	if (!list_empty(&queue->irqqueue))
+diff -ruN upstream_uvc/uvc_v4l2.c uvcvideo_zc/uvc_v4l2.c
+--- upstream_uvc/uvc_v4l2.c	2026-12-15 03:13:20.242396185 +0800
++++ uvcvideo_zc/uvc_v4l2.c	2026-12-15 03:16:13.403529523 +0800
+@@ -568,13 +568,14 @@
+ 	struct uvc_video_chain *chain = handle->chain;
+ 	struct uvc_streaming *stream = handle->stream;
+ 
+-	strlcpy(cap->driver, "uvcvideo", sizeof(cap->driver));
++	strlcpy(cap->driver, "uvcvideo_zc", sizeof(cap->driver));
+ 	strlcpy(cap->card, vdev->name, sizeof(cap->card));
+ 	usb_make_path(stream->dev->udev, cap->bus_info, sizeof(cap->bus_info));
+ 	cap->capabilities = V4L2_CAP_DEVICE_CAPS | V4L2_CAP_STREAMING
+-			  | chain->caps;
++			  | V4L2_CAP_READWRITE | chain->caps;
+ 	if (stream->type == V4L2_BUF_TYPE_VIDEO_CAPTURE)
+-		cap->device_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING;
++		cap->device_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING
++				 | V4L2_CAP_READWRITE;
+ 	else
+ 		cap->device_caps = V4L2_CAP_VIDEO_OUTPUT | V4L2_CAP_STREAMING;
+ 
+@@ -1414,8 +1415,18 @@
+ static ssize_t uvc_v4l2_read(struct file *file, char __user *data,
+ 		    size_t count, loff_t *ppos)
+ {
+-	uvc_trace(UVC_TRACE_CALLS, "uvc_v4l2_read: not implemented.\n");
+-	return -EINVAL;
++	struct uvc_fh *handle = file->private_data;
++	struct uvc_streaming *stream = handle->stream;
++	int ret;
++
++	uvc_trace(UVC_TRACE_CALLS, "uvc_v4l2_read\n");
++
++	ret = uvc_acquire_privileges(handle);
++	if (ret < 0)
++		return ret;
++
++	return uvc_queue_read(&stream->queue, data, count, ppos,
++			      file->f_flags & O_NONBLOCK);
+ }
+ 
+ static int uvc_v4l2_mmap(struct file *file, struct vm_area_struct *vma)
+diff -ruN upstream_uvc/uvcvideo.h uvcvideo_zc/uvcvideo.h
+--- upstream_uvc/uvcvideo.h	2026-12-15 03:13:18.390379782 +0800
++++ uvcvideo_zc/uvcvideo.h	2026-12-15 03:16:13.399529273 +0800
+@@ -194,7 +194,7 @@
+  * Driver specific constants.
+  */
+ 
+-#define DRIVER_VERSION		"1.1.1"
++#define DRIVER_VERSION		"1.1.1-zc"
+ 
+ /* Number of isochronous URBs. */
+ #define UVC_URBS		5
+@@ -442,6 +442,22 @@
+ #define UVC_QUEUE_DISCONNECTED		(1 << 0)
+ #define UVC_QUEUE_DROP_CORRUPTED	(1 << 1)
+ 
++struct uvc_zc_stats {
++	atomic64_t frames_done;
++	atomic64_t frames_dropped;
++	atomic64_t dmabuf_exports;
++	atomic64_t read_calls;
++	atomic64_t read_bytes;
++	u64 last_done_ns;
++	u64 last_interval_ns;
++	u64 total_interval_ns;
++	u64 interval_samples;
++	u64 last_frame_bytes;
++	dma_addr_t last_dma_addr;
++	unsigned int alloc_buf_count;
++	unsigned int alloc_buf_size;
++};
++
+ struct uvc_video_queue {
+ 	struct vb2_queue queue;
+ 	struct mutex mutex;			/* Protects queue */
+@@ -451,6 +467,8 @@
+ 
+ 	spinlock_t irqlock;			/* Protects irqqueue */
+ 	struct list_head irqqueue;
++
++	struct uvc_zc_stats zc_stats;
+ };
+ 
+ struct uvc_video_chain {
+@@ -721,6 +739,9 @@
+ 		struct vm_area_struct *vma);
+ extern unsigned int uvc_queue_poll(struct uvc_video_queue *queue,
+ 		struct file *file, poll_table *wait);
++extern ssize_t uvc_queue_read(struct uvc_video_queue *queue,
++		char __user *data, size_t count, loff_t *ppos, int nonblocking);
++extern unsigned int uvc_zc_debug;
+ #ifndef CONFIG_MMU
+ extern unsigned long uvc_queue_get_unmapped_area(struct uvc_video_queue *queue,
+ 		unsigned long pgoff);
